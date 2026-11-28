@@ -44,3 +44,6 @@ CONFIG_CC_MISO_GPIO=13
 CONFIG_CC_CSN_GPIO=10
 CONFIG_CC_GDO0_GPIO=4
 CONFIG_CC_GDO2_GPIO=5
+
+# mg1: a stuck task reboots the device instead of only printing a backtrace
+CONFIG_ESP_TASK_WDT_PANIC=y

@@ -16,6 +16,8 @@ static const char *TAG = "MQTT";
 #include "freertos/task.h"
 #include "esp_event.h"
 #include "esp_app_desc.h"
+#include "esp_system.h"
+#include "esp_heap_caps.h"
 
 #include "mqtt_client.h"
 #include "cJSON.h"
@@ -72,6 +74,12 @@ struct mqtt_data {
   esp_mqtt_client_handle_t client;
 
   uint8_t info;
+
+  // mg1: connectivity watchdog and health reporting
+  bool wdt_armed;
+  TickType_t last_connected;
+  TickType_t last_health;
+  uint32_t connects;
 };
 
 static struct mqtt_data *mqtt_ctxt( void ) {
@@ -86,7 +94,7 @@ static struct mqtt_data *mqtt_ctxt( void ) {
           .qos = 1,
           .retain = 1,
     	},
-		  .keepalive=20,
+		  .keepalive=60,  // mg1: was 20; ride out short Wi-Fi congestion
       },
     },
     .client = NULL,
@@ -352,6 +360,7 @@ static void mqtt_event_handler( void *handler_args, esp_event_base_t base, int32
 //  esp_mqtt_client_handle_t client = event->client;
   switch ((esp_mqtt_event_id_t)event_id) {
   case MQTT_EVENT_CONNECTED:
+    ctxt->connects++;
     ESP_LOGI(TAG, "MQTT_EVENT_CONNECTED");
     mqtt_set_state( ctxt, MQTT_CONNECTED );
     break;
@@ -455,14 +464,82 @@ static void mqtt_state_machine( struct mqtt_data *ctxt ) {
   };
 }
 
+/*******************************************************************************
+ * mg1: connectivity watchdog
+ *
+ * If MQTT has been down for MQTT_WDT_TIMEOUT_S the device restarts itself.
+ * Armed once MQTT has connected since boot, or straight away when this boot
+ * was itself a restart (software reset, panic or watchdog), so a device that
+ * was working before keeps trying.  An unconfigured device never restarts.
+ */
+#define MQTT_WDT_TIMEOUT_S  600
+#define HEALTH_PERIOD_S     60
+
+static char const *reset_reason_text( esp_reset_reason_t r ) {
+  switch( r ) {
+  case ESP_RST_POWERON:  return "poweron";
+  case ESP_RST_SW:       return "software";
+  case ESP_RST_PANIC:    return "panic";
+  case ESP_RST_INT_WDT:  return "int_wdt";
+  case ESP_RST_TASK_WDT: return "task_wdt";
+  case ESP_RST_WDT:      return "wdt";
+  case ESP_RST_BROWNOUT: return "brownout";
+  case ESP_RST_USB:      return "usb";
+  case ESP_RST_DEEPSLEEP:return "deepsleep";
+  case ESP_RST_EXT:      return "external";
+  default:               return "other";
+  }
+}
+
+static void mqtt_publish_health( struct mqtt_data *ctxt ) {
+  char topic[64], data[192];
+  sprintf( topic, "ramses_esp/%s/health", device() );
+  sprintf( data, "{\"free\":%u,\"min_free\":%u,\"largest\":%u,\"uptime\":%lu,\"connects\":%lu,\"reset\":\"%s\"}",
+           (unsigned)esp_get_free_heap_size(),
+           (unsigned)esp_get_minimum_free_heap_size(),
+           (unsigned)heap_caps_get_largest_free_block( MALLOC_CAP_8BIT ),
+           (unsigned long)( xTaskGetTickCount() / configTICK_RATE_HZ ),
+           (unsigned long)ctxt->connects,
+           reset_reason_text( esp_reset_reason() ) );
+  // QoS 0, queued for the MQTT task so this never blocks
+  esp_mqtt_client_enqueue( ctxt->client, topic, data, 0, 0, 0, true );
+}
+
+static void mqtt_watchdog( struct mqtt_data *ctxt ) {
+  TickType_t now = xTaskGetTickCount();
+
+  if( mqtt_connected( ctxt ) ) {
+    ctxt->wdt_armed = true;
+    ctxt->last_connected = now;
+    if( ctxt->state==MQTT_ACTIVE && ( now - ctxt->last_health ) >= pdMS_TO_TICKS( HEALTH_PERIOD_S*1000 ) ) {
+      ctxt->last_health = now;
+      mqtt_publish_health( ctxt );
+    }
+    return;
+  }
+
+  if( ctxt->wdt_armed && ( now - ctxt->last_connected ) >= pdMS_TO_TICKS( MQTT_WDT_TIMEOUT_S*1000 ) ) {
+    printf("# MQTT: no connection for %d s, restarting\n", MQTT_WDT_TIMEOUT_S );
+    ESP_LOGE( TAG, "no connection for %d s, restarting", MQTT_WDT_TIMEOUT_S );
+    vTaskDelay( 100/portTICK_PERIOD_MS );
+    esp_restart();
+  }
+}
+
 static void Mqtt( void *param ) {
   struct mqtt_data *ctxt = param;
 
   ESP_LOGI( TAG, "Task Started");
+
+  esp_reset_reason_t rr = esp_reset_reason();
+  ctxt->wdt_armed = ( rr==ESP_RST_SW || rr==ESP_RST_PANIC || rr==ESP_RST_INT_WDT || rr==ESP_RST_TASK_WDT || rr==ESP_RST_WDT );
+  ctxt->last_connected = xTaskGetTickCount();
+  ctxt->last_health = ctxt->last_connected - pdMS_TO_TICKS( HEALTH_PERIOD_S*1000 );
   vTaskDelay( 5000/portTICK_PERIOD_MS );
 
   do {
 	  mqtt_state_machine( ctxt );
+    mqtt_watchdog( ctxt );
     vTaskDelay( 50/portTICK_PERIOD_MS );
   } while(1);
 }
